@@ -17,10 +17,13 @@ from __future__ import annotations
 import difflib
 from collections import Counter
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from panoptis.graph.traverse import Graph
-from panoptis.query.workspace import Workspace
+if TYPE_CHECKING:
+    from panoptis.graph.traverse import Graph
+    from panoptis.query.workspace import Workspace
+
+DEFAULT_ALIGNMENT_CELL_BUDGET = 250_000
 
 
 def signature(e: dict[str, Any]) -> str:
@@ -157,19 +160,108 @@ def _content_divergence(x: dict[str, Any], y: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def compare(ws: Workspace, ref_a: str, ref_b: str) -> dict[str, Any]:
+def _bounded_align(
+    sa: list[str],
+    sb: list[str],
+    ka: list[str],
+    kb: list[str],
+    max_cells: int,
+) -> dict[str, Any]:
+    """Align runs with prefix/suffix trimming and an explicit cell work budget."""
+    na, nb = len(ka), len(kb)
+    prefix = 0
+    while prefix < na and prefix < nb and ka[prefix] == kb[prefix] and sa[prefix] == sb[prefix]:
+        prefix += 1
+
+    suffix = 0
+    while (
+        prefix + suffix < na
+        and prefix + suffix < nb
+        and ka[na - 1 - suffix] == kb[nb - 1 - suffix]
+        and sa[na - 1 - suffix] == sb[nb - 1 - suffix]
+    ):
+        suffix += 1
+
+    mid_a_end = na - suffix
+    mid_b_end = nb - suffix
+    mid_len_a = mid_a_end - prefix
+    mid_len_b = mid_b_end - prefix
+    estimated_cells = mid_len_a * mid_len_b
+
+    if estimated_cells > max_cells:
+        ops: list[tuple[str, int, int, int, int]] = []
+        if prefix:
+            ops.append(("equal", 0, prefix, 0, prefix))
+        if mid_len_a or mid_len_b:
+            ops.append(("replace", prefix, mid_a_end, prefix, mid_b_end))
+        if suffix:
+            ops.append(("equal", mid_a_end, na, mid_b_end, nb))
+        matched = prefix + suffix
+        total = na + nb
+        similarity = (2.0 * matched / total) if total else 1.0
+        return {
+            "ops": ops,
+            "similarity": similarity,
+            "incomplete": True,
+            "reason": "alignment_budget_exceeded",
+            "processed_range": {"a": [0, prefix], "b": [0, prefix], "suffix_matched": suffix},
+            "work_units": estimated_cells,
+            "budget": max_cells,
+        }
+
+    mid_ops = _right_shift_gaps(
+        difflib.SequenceMatcher(
+            a=ka[prefix:mid_a_end], b=kb[prefix:mid_b_end], autojunk=False
+        ).get_opcodes(),
+        ka[prefix:mid_a_end],
+        kb[prefix:mid_b_end],
+    )
+    ops = []
+    if prefix:
+        ops.append(("equal", 0, prefix, 0, prefix))
+    for tag, i1, i2, j1, j2 in mid_ops:
+        ops.append((tag, i1 + prefix, i2 + prefix, j1 + prefix, j2 + prefix))
+    if suffix:
+        ops.append(("equal", mid_a_end, na, mid_b_end, nb))
+
+    if mid_len_a == 0 and mid_len_b == 0:
+        similarity = 1.0
+    else:
+        sig_matches = difflib.SequenceMatcher(
+            a=sa[prefix:mid_a_end], b=sb[prefix:mid_b_end], autojunk=False
+        ).get_matching_blocks()
+        matched_sigs = prefix + suffix + sum(block.size for block in sig_matches)
+        total = na + nb
+        similarity = (2.0 * matched_sigs / total) if total else 1.0
+
+    return {
+        "ops": ops,
+        "similarity": similarity,
+        "incomplete": False,
+        "reason": None,
+        "processed_range": {"a": [0, na], "b": [0, nb], "suffix_matched": suffix},
+        "work_units": estimated_cells,
+        "budget": max_cells,
+    }
+
+
+def compare(
+    ws: Workspace,
+    ref_a: str,
+    ref_b: str,
+    *,
+    max_alignment_cells: int = DEFAULT_ALIGNMENT_CELL_BUDGET,
+) -> dict[str, Any]:
     a, b = summarize(ws, ref_a), summarize(ws, ref_b)
     ea, eb = a["events"], b["events"]
     sa, sb = [signature(e) for e in ea], [signature(e) for e in eb]
-    sm = difflib.SequenceMatcher(a=sa, b=sb, autojunk=False)
     # the earliest divergence is located on (signature, status): with repeated identical calls
     # (retries), aligning on the signature alone lets extra attempts be 'inserted' before the
     # first one, blaming an attempt that behaved identically in both runs
     ka = [f"{s}|{e['status']}" for s, e in zip(sa, ea, strict=True)]
     kb = [f"{s}|{e['status']}" for s, e in zip(sb, eb, strict=True)]
-    ops = _right_shift_gaps(
-        difflib.SequenceMatcher(a=ka, b=kb, autojunk=False).get_opcodes(), ka, kb
-    )
+    alignment = _bounded_align(sa, sb, ka, kb, max_alignment_cells)
+    ops = alignment["ops"]
     divergence: dict[str, Any] | None = None
     aligned: list[tuple[int, int]] = []
     for tag, i1, i2, j1, j2 in ops:
@@ -242,7 +334,7 @@ def compare(ws: Workspace, ref_a: str, ref_b: str) -> dict[str, Any]:
         "only_in_b": _counter_diff(cb, ca),
         "edges_only_in_a": _edge_diff(ws, a, b),
         "edges_only_in_b": _edge_diff(ws, b, a),
-        "alignment_similarity": round(sm.ratio(), 4),
+        "alignment_similarity": round(alignment["similarity"], 4),
         "graph_a": a["graph"],
         "graph_b": b["graph"],
     }
@@ -262,8 +354,16 @@ def compare(ws: Workspace, ref_a: str, ref_b: str) -> dict[str, Any]:
     return {
         "run_a": _run_brief(a),
         "run_b": _run_brief(b),
-        "identical_structure": not first_struct,
+        "identical_structure": (not first_struct) and (not alignment["incomplete"]),
         "earliest_divergence": divergence,
+        "comparison_status": {
+            "complete": not alignment["incomplete"],
+            "incomplete": alignment["incomplete"],
+            "reason": alignment["reason"],
+            "processed_range": alignment["processed_range"],
+            "work_units": alignment["work_units"],
+            "budget": alignment["budget"],
+        },
         "structural": structural,
         "resources": resources,
         "information": information,
